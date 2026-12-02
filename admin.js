@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import { verifyPassword } from "./password.js";
-import { LIST_DEFS, ValidationError } from "./whitelist-store.js";
+import { LIST_DEFS, CHARACTER_DEFS, ValidationError } from "./whitelist-store.js";
 
 const SESSION_ABSOLUTE_MS = 8 * 60 * 60_000; // hard limit for a session
 const SESSION_IDLE_MS = 60 * 60_000; // inactivity limit
 const MAX_SESSIONS = 10;
-const MAX_BODY_BYTES = 8 * 1024;
+const MAX_BODY_BYTES = 24 * 1024; // a rule text can be 4000 Cyrillic chars (~8 KB in UTF-8)
 
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_MAX_PER_IP = 5; // attempts per IP per window
@@ -103,6 +103,12 @@ function assertJsonBody(req) {
   if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
     throw new HttpError(415, "Очікується application/json");
   }
+}
+
+function parseRuleNum(raw) {
+  if (typeof raw === "number") return raw;
+  if (typeof raw === "string" && raw.trim() !== "") return Number(raw.trim());
+  return NaN;
 }
 
 function parseValue(raw) {
@@ -302,6 +308,66 @@ export function createAdminHandler({ store, login, passwordHash }) {
       return sendJson(res, secure, 200, { lists });
     }
 
+    // --- Prompt rules ---
+    if (api === "rules" && method === "GET") {
+      const characters = Object.entries(CHARACTER_DEFS).map(([key, def]) => ({
+        key,
+        title: def.title,
+        conditions: Object.entries(def.conditions).map(([value, label]) => ({ value, label })),
+        rules: store.getRules(key),
+      }));
+      return sendJson(res, secure, 200, { characters });
+    }
+
+    const rm = api.match(/^rules\/([a-z]+)(?:\/(\d{1,15}|reset|preview))?$/);
+    if (rm) {
+      const [, character, part] = rm;
+      if (!CHARACTER_DEFS[character]) throw new HttpError(404, "Невідомий персонаж");
+
+      if (method === "GET" && part === "preview") {
+        const q = new URL(req.url, "http://localhost").searchParams;
+        const a = q.get("aggr");
+        const aggression = a === "0" || a === "1" || a === "2" ? Number(a) : 1;
+        const prompt = store.buildPrompt(character, { aggression, fear: q.get("fear") === "1" });
+        return sendJson(res, secure, 200, { prompt });
+      }
+      if (method === "POST" && part === undefined) {
+        assertJsonBody(req);
+        const body = await readJson(req);
+        const rawNum = body.num;
+        const num = rawNum === undefined || rawNum === null || rawNum === "" ? undefined : parseRuleNum(rawNum);
+        await store.addRule(character, {
+          num,
+          cond: typeof body.cond === "string" ? body.cond : "",
+          text: typeof body.text === "string" ? body.text : "",
+          enabled: body.enabled !== false,
+        });
+        console.log(`[admin] правила ${character}: додано правило`);
+        return sendJson(res, secure, 200, { ok: true });
+      }
+      if (method === "POST" && part === "reset") {
+        await store.resetRules(character);
+        console.log(`[admin] правила ${character}: скинуто до стандартних`);
+        return sendJson(res, secure, 200, { ok: true });
+      }
+      if (method === "PUT" && /^\d+$/.test(part ?? "")) {
+        assertJsonBody(req);
+        const body = await readJson(req);
+        await store.updateRule(character, Number(part), {
+          num: parseRuleNum(body.num),
+          text: typeof body.text === "string" ? body.text : "",
+          enabled: body.enabled !== false,
+        });
+        console.log(`[admin] правила ${character}: змінено правило #${part}`);
+        return sendJson(res, secure, 200, { ok: true });
+      }
+      if (method === "DELETE" && /^\d+$/.test(part ?? "")) {
+        await store.removeRule(character, Number(part));
+        console.log(`[admin] правила ${character}: видалено правило #${part}`);
+        return sendJson(res, secure, 200, { ok: true });
+      }
+    }
+
     const m = api.match(/^lists\/([a-z_]+)(?:\/(-?\d{1,19}))?$/);
     if (m) {
       const [, name, valuePart] = m;
@@ -386,6 +452,20 @@ const PAGE_HTML = `<!doctype html>
   .msg { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); max-width:90vw; padding:10px 16px; border-radius:10px; background:var(--text); color:var(--bg); font-size:14px; }
   .msg.err { background:var(--danger); color:#fff; }
   .hidden { display:none; }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:16px; }
+  .tab.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+  textarea { width:100%; min-height:90px; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:transparent; color:inherit; font:inherit; resize:vertical; }
+  textarea:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  input[type=checkbox] { width:auto; }
+  input.num { width:90px; }
+  select { padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:inherit; font:inherit; max-width:100%; }
+  .rule-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  .check { display:flex; gap:6px; align-items:center; margin:0; font-size:14px; color:var(--text); }
+  .badge { font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+  .rule-actions { display:flex; gap:6px; margin-top:8px; }
+  .preview { white-space:pre-wrap; word-break:break-word; font:13px/1.45 ui-monospace, Consolas, monospace; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; margin:10px 0 0; max-height:420px; overflow:auto; }
+  .tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
+  details > summary { cursor:pointer; font-weight:600; }
   @media (max-width:640px) {
     .row, .add { grid-template-columns: 1fr; }
     .row.head { display:none; }
@@ -408,9 +488,10 @@ const PAGE_HTML = `<!doctype html>
 
   <section id="app-view" class="hidden">
     <header>
-      <h1>Білі списки ботів</h1>
+      <h1>Адмінка ботів</h1>
       <button id="logout-btn" type="button">Вийти</button>
     </header>
+    <nav id="tabs" class="tabs" role="tablist"></nav>
     <div id="lists"></div>
   </section>
 </main>
@@ -422,6 +503,7 @@ const PAGE_HTML = `<!doctype html>
   const $ = (id) => document.getElementById(id);
   let csrf = null;
   let msgTimer = null;
+  let tab = "lists";
 
   // Build DOM with textContent only (never innerHTML), so list data can't inject markup.
   function el(tag, props = {}, ...children) {
@@ -464,6 +546,7 @@ const PAGE_HTML = `<!doctype html>
 
   function showLogin() {
     csrf = null;
+    tab = "lists";
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     $("password").value = "";
@@ -473,7 +556,8 @@ const PAGE_HTML = `<!doctype html>
   async function showApp() {
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
-    await loadLists();
+    renderTabs();
+    await refreshView();
   }
 
   async function loadLists() {
@@ -501,7 +585,7 @@ const PAGE_HTML = `<!doctype html>
         try {
           await api("POST", "lists/" + list.name, { value: entry.value, label: labelInput.value });
           toast("Збережено");
-          await loadLists();
+          await refreshView();
         } catch (e) { toast(e.message, true); } finally { save.disabled = false; }
       });
       del.addEventListener("click", async () => {
@@ -510,7 +594,7 @@ const PAGE_HTML = `<!doctype html>
         try {
           await api("DELETE", "lists/" + list.name + "/" + entry.value);
           toast("Видалено");
-          await loadLists();
+          await refreshView();
         } catch (e) { toast(e.message, true); del.disabled = false; }
       });
 
@@ -525,13 +609,142 @@ const PAGE_HTML = `<!doctype html>
       try {
         await api("POST", "lists/" + list.name, { value: idInput.value, label: newLabel.value });
         toast("Додано");
-        await loadLists();
+        await refreshView();
       } catch (e) { toast(e.message, true); } finally { addBtn.disabled = false; }
     });
     card.append(el("div", { class: "add" },
       el("div", {}, el("label", {}, "ID"), idInput),
       el("div", {}, el("label", {}, list.labelTitle + (list.labelRequired ? "" : " (необов'язково)")), newLabel),
       addBtn));
+    return card;
+  }
+
+  const TABS = [
+    { id: "lists", label: "Білі списки" },
+    { id: "vova", label: "Правила: Вова" },
+    { id: "st", label: "Правила: Віталя" },
+  ];
+
+  function renderTabs() {
+    $("tabs").replaceChildren(...TABS.map((t) => {
+      const b = el("button", { type: "button", class: t.id === tab ? "tab active" : "tab", role: "tab", "aria-selected": String(t.id === tab) }, t.label);
+      b.addEventListener("click", async () => {
+        tab = t.id;
+        renderTabs();
+        try { await refreshView(); } catch (e) { toast(e.message, true); }
+      });
+      return b;
+    }));
+  }
+
+  async function refreshView() {
+    if (tab === "lists") return loadLists();
+    const { characters } = await api("GET", "rules");
+    const ch = characters.find((c) => c.key === tab);
+    $("lists").replaceChildren(renderRules(ch));
+  }
+
+  function renderRules(ch) {
+    const root = el("div", {});
+    const intro = el("section", { class: "card" },
+      el("h2", {}, "Правила: " + ch.title),
+      el("p", { class: "muted" }, "Зміни діють одразу, перезапуск не потрібен. Номер правила сталий: після видалення інших правил посилання на кшталт «пункт 8» у текстах не збиваються. Номер 0 це вступний рядок без номера. Правила з умовою діють лише в зазначеному режимі. Не видаляйте правила, які згадують блоки ЗАВДАННЯ та СЛУЖБОВІ ПРИМІТКИ: бот формує запити саме з ними."),
+      renderPreview(ch));
+    root.append(intro);
+    for (const rule of ch.rules) root.append(renderRule(ch, rule));
+    root.append(renderAddRule(ch));
+
+    const reset = el("button", { type: "button", class: "danger" }, "Скинути всі правила до стандартних");
+    reset.addEventListener("click", async () => {
+      if (!confirm("Усі правила персонажа «" + ch.title + "» буде замінено стандартними, ваші зміни та нові правила зникнуть. Продовжити?")) return;
+      reset.disabled = true;
+      try {
+        await api("POST", "rules/" + ch.key + "/reset", {});
+        toast("Скинуто до стандартних");
+        await refreshView();
+      } catch (e) { toast(e.message, true); reset.disabled = false; }
+    });
+    root.append(el("div", { class: "tools" }, reset));
+    return root;
+  }
+
+  function renderPreview(ch) {
+    const out = el("pre", { class: "preview hidden" });
+    const aggr = el("select", { "aria-label": "Агресивність" },
+      el("option", { value: "0" }, "Агресія 0"), el("option", { value: "1", selected: "selected" }, "Агресія 1"), el("option", { value: "2" }, "Агресія 2"));
+    const fear = el("input", { type: "checkbox", id: "fear-" + ch.key });
+    const fearLabel = el("label", { class: "check", for: "fear-" + ch.key }, fear, "Босс лякає");
+    const btn = el("button", { type: "button" }, "Показати підсумковий промпт");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const q = ch.key === "vova" ? "?aggr=" + aggr.value + "&fear=" + (fear.checked ? "1" : "0") : "";
+        const data = await api("GET", "rules/" + ch.key + "/preview" + q);
+        out.textContent = data.prompt;
+        out.classList.remove("hidden");
+      } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
+    });
+    const tools = el("div", { class: "tools" }, btn);
+    if (ch.key === "vova") tools.append(aggr, fearLabel);
+    return el("details", {}, el("summary", {}, "Підсумковий промпт (як його бачить Gemini)"), tools, out);
+  }
+
+  function renderRule(ch, rule) {
+    const card = el("section", { class: "card" });
+    const numInput = el("input", { type: "number", min: "0", max: "999", class: "num", value: String(rule.num), "aria-label": "Номер правила" });
+    const enabled = el("input", { type: "checkbox", id: "en-" + rule.id });
+    enabled.checked = rule.enabled;
+    const text = el("textarea", { rows: "5", maxlength: "4000", "aria-label": "Текст правила" });
+    text.value = rule.text;
+
+    const head = el("div", { class: "rule-head" }, el("strong", {}, rule.num === 0 ? "Вступ, №" : "Пункт №"), numInput);
+    if (rule.cond) {
+      const found = ch.conditions.find((c) => c.value === rule.cond);
+      head.append(el("span", { class: "badge" }, found ? found.label : rule.cond));
+    }
+    head.append(el("label", { class: "check", for: "en-" + rule.id }, enabled, "активне"));
+
+    const save = el("button", { type: "button", class: "primary" }, "Зберегти");
+    const del = el("button", { type: "button", class: "danger" }, "Видалити");
+    save.addEventListener("click", async () => {
+      save.disabled = true;
+      try {
+        await api("PUT", "rules/" + ch.key + "/" + rule.id, { num: numInput.value, text: text.value, enabled: enabled.checked });
+        toast("Збережено");
+        await refreshView();
+      } catch (e) { toast(e.message, true); } finally { save.disabled = false; }
+    });
+    del.addEventListener("click", async () => {
+      if (!confirm("Видалити правило №" + rule.num + "?")) return;
+      del.disabled = true;
+      try {
+        await api("DELETE", "rules/" + ch.key + "/" + rule.id);
+        toast("Видалено");
+        await refreshView();
+      } catch (e) { toast(e.message, true); del.disabled = false; }
+    });
+    card.append(head, text, el("div", { class: "rule-actions" }, save, del));
+    return card;
+  }
+
+  function renderAddRule(ch) {
+    const card = el("section", { class: "card" }, el("h2", {}, "Нове правило"));
+    const numInput = el("input", { type: "number", min: "0", max: "999", class: "num", placeholder: "авто", "aria-label": "Номер правила" });
+    const cond = el("select", { "aria-label": "Умова" }, ...ch.conditions.map((c) => el("option", { value: c.value }, c.label)));
+    const text = el("textarea", { rows: "5", maxlength: "4000", "aria-label": "Текст нового правила", placeholder: "Текст правила без номера" });
+    const head = el("div", { class: "rule-head" }, el("strong", {}, "Номер"), numInput);
+    if (ch.conditions.length > 1) head.append(cond);
+    const add = el("button", { type: "button", class: "primary" }, "Додати правило");
+    add.addEventListener("click", async () => {
+      add.disabled = true;
+      try {
+        await api("POST", "rules/" + ch.key, { num: numInput.value, cond: cond.value, text: text.value });
+        toast("Правило додано");
+        await refreshView();
+      } catch (e) { toast(e.message, true); } finally { add.disabled = false; }
+    });
+    card.append(head, text, el("div", { class: "rule-actions" }, add),
+      el("p", { class: "muted" }, "Порожній номер означає наступний вільний. Номер, що вже існує, дозволений: тоді буде кілька правил з одним номером (корисно для варіантів за умовою)."));
     return card;
   }
 
