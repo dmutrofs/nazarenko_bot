@@ -623,6 +623,7 @@ const PAGE_HTML = `<!doctype html>
     { id: "lists", label: "Білі списки" },
     { id: "vova", label: "Правила: Вова" },
     { id: "st", label: "Правила: Віталя" },
+    { id: "nd", label: "Правила: Надя" },
   ];
 
   function renderTabs() {

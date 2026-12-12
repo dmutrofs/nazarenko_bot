@@ -81,6 +81,10 @@ export const CHARACTER_DEFS = {
     title: "Віталя Сторожук",
     conditions: { "": "Завжди" },
   },
+  nd: {
+    title: "Надя Донецкая",
+    conditions: { "": "Завжди" },
+  },
 };
 
 const MAX_RULE_TEXT = 4000;

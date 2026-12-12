@@ -28,6 +28,17 @@ if (!geminiKeySt) {
   process.exit(1);
 }
 
+const tokenNd = process.env.BOT_TOKEN_ND;
+if (!tokenNd) {
+  console.error("Не знайдено BOT_TOKEN_ND (токен бота Наді Донецкої). Додайте його у файл .env");
+  process.exit(1);
+}
+const geminiKeyNd = process.env.GEMINI_API_KEY_ND;
+if (!geminiKeyNd) {
+  console.error("Не знайдено GEMINI_API_KEY_ND (ключ Gemini для Наді Донецкої). Додайте його у файл .env");
+  process.exit(1);
+}
+
 const tursoUrl = process.env.TURSO_DATABASE_URL;
 if (!tursoUrl) {
   console.error("Не знайдено TURSO_DATABASE_URL (libsql://...). Додайте його у файл .env");
@@ -60,6 +71,13 @@ const ST_BOT_ID = Number(tokenSt.split(":")[0]);
 const aiSt = new GoogleGenAI({ apiKey: geminiKeySt, httpOptions: { apiVersion: "v1beta" } });
 const GEMINI_MODELS_ST = process.env.GEMINI_MODELS_ST
   ? process.env.GEMINI_MODELS_ST.split(",").map((m) => m.trim()).filter(Boolean)
+  : GEMINI_MODELS;
+
+const botNd = new Bot(tokenNd);
+const ND_BOT_ID = Number(tokenNd.split(":")[0]);
+const aiNd = new GoogleGenAI({ apiKey: geminiKeyNd, httpOptions: { apiVersion: "v1beta" } });
+const GEMINI_MODELS_ND = process.env.GEMINI_MODELS_ND
+  ? process.env.GEMINI_MODELS_ND.split(",").map((m) => m.trim()).filter(Boolean)
   : GEMINI_MODELS;
 
 const parseIdList = (raw) =>
@@ -393,34 +411,49 @@ function chainCount(chatId, who) {
   c.last = Date.now();
 }
 
+// Telegram IDs of our own bots -> internal keys.
+const botKeyById = new Map([
+  [VOVA_BOT_ID, "vova"],
+  [ST_BOT_ID, "st"],
+  [ND_BOT_ID, "nd"],
+]);
+const BOT_TITLES = { vova: "Вова Назаренко", st: "Віталя Сторожук", nd: "Надя Донецкая" };
+
 function startBotChain(chatId, who, replied) {
-  const otherId = who === "vova" ? ST_BOT_ID : VOVA_BOT_ID;
-  if (replied?.from?.id !== otherId) return null;
+  const otherKey = botKeyById.get(replied?.from?.id);
+  if (!otherKey || otherKey === who) return null;
   const gen = ++chainSeq;
-  botChains.set(chatId, { vova: 0, st: 0, gen, last: Date.now() });
+  botChains.set(chatId, { vova: 0, st: 0, nd: 0, gen, last: Date.now() });
   chainCount(chatId, who);
   console.log(`[chain] чат ${chatId}: нова розмова ботів #${gen}, почав ${who}`);
   return gen;
 }
 
+const botRuntime = {
+  vova: { api: bot.api, reply: (a) => vovaReply(a), isAsleep: () => botState.asleep },
+  st: { api: botSt.api, reply: (a) => stReply(a), isAsleep: () => stState.asleep },
+  nd: { api: botNd.api, reply: (a) => ndReply(a), isAsleep: () => ndState.asleep },
+};
+
 function relayBotChain(chatId, who, sent, gen) {
   if (!gen || !sent?.reply_to_message) return;
-  const other = who === "vova" ? "st" : "vova";
-  const api = other === "vova" ? bot.api : botSt.api;
-  const reply = other === "vova" ? vovaReply : stReply;
+  // The bot whose message was replied to answers next.
+  const other = botKeyById.get(sent.reply_to_message.from?.id);
+  if (!other || other === who) return;
+  const { api, reply, isAsleep } = botRuntime[other];
   const threadId = sent.is_topic_message ? sent.message_thread_id : undefined;
 
   (async () => {
     await sleep(botChainDelay());
     if (!chainActive(chatId, gen)) return;
-    if (!AUTO_REPLY_ENABLED || (other === "vova" ? botState.asleep : stState.asleep)) return;
+    if (!AUTO_REPLY_ENABLED || isAsleep()) return;
     if (!chainAllows(chatId, other)) {
       console.log(`[chain] #${gen}: ${other} вичерпав ліміт ${BOT_CHAIN_MAX}, розмову завершено`);
       return;
     }
     chainCount(chatId, other);
     const answered = await withTyping(api, chatId, threadId, () =>
-      reply({ api, chatId, msg: sent, botMsg: sent.reply_to_message, user: sent.from, fromOtherBot: true })
+      reply({ api, chatId, msg: sent, botMsg: sent.reply_to_message, user: sent.from, fromOtherBot: true, fromBot: who })
     );
     relayBotChain(chatId, other, answered, gen);
   })().catch((err) => console.error(`[chain] #${gen}: помилка (${other}):`, err.message));
@@ -550,6 +583,16 @@ const FLOOD_REPLIES = {
     "Мухтар уже на тебе гарчить, відстань по-хорошому",
     "Шо ти мене смикаєш, я з корефанами Союз-Віктан дегустую",
   ],
+  nd: [
+    "отстань, я щас с девчонками пиво допиваю",
+    "ой всё, не доставай меня, я отдыхаю",
+    "та погоди ты, дай сначала налить",
+    "слышь, не наглей, я занята",
+    "шо ты пристал, я Шахтер смотрю, не мешай",
+    "тю, ты шо, не видишь, я в процессе, отвали",
+    "ну всё, всё, отстань, я с сестрой разговариваю",
+    "не до тебя щас, налей лучше и иди гуляй",
+  ],
   st: [
     "жди жди доберусь іще до тебе",
     "не наривайся шляпа",
@@ -610,7 +653,7 @@ function detectMedia(msg) {
   return null;
 }
 
-async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot }) {
+async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   const text = msgText(msg);
   const media = detectMedia(msg);
@@ -618,7 +661,11 @@ async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot }) {
 
   const notes = [];
   if (fromOtherBot) {
-    notes.push(`Співрозмовник - Віталя Сторожук з Любара, твій головний ворог, це інший бот чату. Відповідай йому як ворогові, у своєму стилі.`);
+    notes.push(
+      fromBot === "nd"
+        ? `Співрозмовниця - Надя Донецкая, це інший бот чату, вигадана знайома з Донецька, яка живе в Малині. Відповідай їй у своєму стилі.`
+        : `Співрозмовник - Віталя Сторожук з Любара, твій головний ворог, це інший бот чату. Відповідай йому як ворогові, у своєму стилі.`
+    );
   }
   const tone = fromOtherBot ? null : await getTone(api, chatId, user);
   if (tone === "friendly") {
@@ -803,15 +850,20 @@ botSt.command("sendaist", async (ctx) => {
       .map((e) => e.user);
     // When the admin replies to Vova's message, the admin only gives the task:
     // the addressee is Vova (the other bot), not the admin.
-    const repliesToVova = replied?.from?.id === VOVA_BOT_ID;
-    if (repliesToVova) {
+    const repliedBotKey = botKeyById.get(replied?.from?.id);
+    const repliesToBot = repliedBotKey === "vova" || repliedBotKey === "nd";
+    if (repliedBotKey === "vova") {
       notes.push(
         `Адресат - Вова Назаренко, старший з Кличків, твій ворог, це інший бот чату. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме Вові, звертайся до нього, а не до адміна.`
+      );
+    } else if (repliedBotKey === "nd") {
+      notes.push(
+        `Адресат - Надя Донецкая, це інший бот чату, вигадана знайома з Донецька. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме Наді, звертайся до неї, а не до адміна.`
       );
     }
     const noteSources = [
       [replied?.from, "Адресат"],
-      ...(repliesToVova ? [] : [[user, "Автор запиту"]]),
+      ...(repliesToBot ? [] : [[user, "Автор запиту"]]),
       ...mentionedUsers.map((u) => [u, "Згаданий у запиті користувач"]),
     ];
     for (const [who, label] of noteSources) {
@@ -822,8 +874,8 @@ botSt.command("sendaist", async (ctx) => {
     const parts = [];
     if (repliedText) {
       parts.push(
-        repliesToVova
-          ? `Повідомлення Вови Назаренка, на яке ти відповідаєш:\n"""\n${repliedText}\n"""`
+        repliesToBot
+          ? `Повідомлення бота ${BOT_TITLES[repliedBotKey]}, на яке ти відповідаєш:\n"""\n${repliedText}\n"""`
           : `Повідомлення з чату (контекст):\n"""\n${repliedText}\n"""`
       );
     }
@@ -880,7 +932,7 @@ botSt.command("upst", (ctx) =>
   })
 );
 
-async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot }) {
+async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   const text = msgText(msg);
   const media = detectMedia(msg);
@@ -888,7 +940,11 @@ async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot }) {
 
   const notes = [];
   if (fromOtherBot) {
-    notes.push(`Співрозмовник - Вова Назаренко, старший з Кличків, твій ворог, це інший бот чату. Відповідай йому як ворогові, у своєму стилі.`);
+    notes.push(
+      fromBot === "nd"
+        ? `Співрозмовниця - Надя Донецкая, це інший бот чату, вигадана знайома з Донецька. Відповідай їй у своєму стилі.`
+        : `Співрозмовник - Вова Назаренко, старший з Кличків, твій ворог, це інший бот чату. Відповідай йому як ворогові, у своєму стилі.`
+    );
   }
   const enemyNote = stEnemyNote(user, "Співрозмовник");
   if (enemyNote) notes.push(enemyNote);
@@ -952,6 +1008,245 @@ botSt.on("message", async (ctx) => {
 
 botSt.catch((err) => console.error("Помилка бота Віталі:", err.error));
 
+// ---------------------------------------------------------------------------
+// Nadya Donetskaya: third bot, reply-only, works like Vitalya's bot
+// (own Telegram token, own Gemini key, shared chat whitelist, rules edited in /admin).
+// ---------------------------------------------------------------------------
+const ndState = {
+  asleep: false,
+};
+const cooldownUntilNd = new Map();
+const autoBusyNd = new Set();
+
+function buildSystemPromptNd() {
+  return store.buildPrompt("nd");
+}
+
+// Light cleanup only: unlike Vitalya, Nadya keeps normal case and punctuation.
+function ndStyle(text) {
+  return text
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .replace(/[—–]/g, "-")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+async function askNadya(prompt) {
+  const raw = await askGemini(prompt, buildSystemPromptNd(), {
+    client: aiNd,
+    models: GEMINI_MODELS_ND,
+    cooldowns: cooldownUntilNd,
+  });
+  const text = ndStyle(raw);
+  if (!text) throw new Error("порожня відповідь після обробки");
+  return text;
+}
+
+botNd.command("sendnd", async (ctx) => {
+  const chat = ctx.chat;
+  const user = ctx.from;
+  if (!user || chat.type === "private") {
+    return ctx.reply("Ця команда працює лише в груповому чаті.");
+  }
+  if (!ALLOWED_CHAT_IDS.has(chat.id)) return;
+  if (!(await isAdmin(ctx))) return;
+
+  const text = ctx.match.trim();
+  if (!text) {
+    return ctx.reply("Використання: /sendnd <текст повідомлення>");
+  }
+
+  const threadId = ctx.msg.is_topic_message ? ctx.msg.message_thread_id : undefined;
+  const repliedMsg = getRepliedMessage(ctx, threadId);
+  const replyTo = repliedMsg?.message_id;
+
+  const gen = startBotChain(chat.id, "nd", repliedMsg);
+
+  const sent = await ctx.api.sendMessage(chat.id, text, {
+    message_thread_id: threadId,
+    reply_parameters: replyTo ? { message_id: replyTo } : undefined,
+  });
+  relayBotChain(chat.id, "nd", sent, gen);
+  await ctx.deleteMessage().catch(() => {});
+});
+
+botNd.command("sendaind", async (ctx) => {
+  const chat = ctx.chat;
+  const user = ctx.from;
+  if (!user || chat.type === "private") {
+    return ctx.reply("Ця команда працює лише в груповому чаті.");
+  }
+  if (!ALLOWED_CHAT_IDS.has(chat.id)) {
+    console.warn(`[nd] ігнор: чат ${chat.id} не в білому списку (від ${user.id})`);
+    return;
+  }
+  if (!(await isAdmin(ctx))) return;
+
+  const threadId = ctx.msg.is_topic_message ? ctx.msg.message_thread_id : undefined;
+  const replied = getRepliedMessage(ctx, threadId);
+  const repliedText = sanitize((replied?.text ?? replied?.caption ?? "").trim());
+  const extra = sanitize(ctx.match.trim());
+
+  if (!repliedText && !extra) {
+    return ctx.reply(
+      "Використання: /sendaind <запит>\nабо відповідь (reply) на текстове повідомлення командою /sendaind"
+    );
+  }
+
+  await ctx.deleteMessage().catch(() => {});
+
+  const typing = () =>
+    ctx.api.sendChatAction(chat.id, "typing", { message_thread_id: threadId }).catch(() => {});
+  typing();
+  const timer = setInterval(typing, 4000);
+
+  try {
+    const notes = [];
+    // When the admin replies to another bot's message, the admin only gives the task:
+    // the addressee is that bot, not the admin.
+    const repliedBotKey = botKeyById.get(replied?.from?.id);
+    const repliesToOtherBot = Boolean(repliedBotKey) && repliedBotKey !== "nd";
+    if (repliesToOtherBot) {
+      notes.push(
+        `Адресат - ${BOT_TITLES[repliedBotKey]}, це інший бот чату, вигаданий персонаж. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме адресату, звертайся до нього, а не до адміна.`
+      );
+    }
+
+    const parts = [];
+    if (repliedText) {
+      parts.push(
+        repliesToOtherBot
+          ? `Повідомлення бота ${BOT_TITLES[repliedBotKey]}, на яке ти відповідаєш:\n"""\n${repliedText}\n"""`
+          : `Повідомлення з чату (контекст):\n"""\n${repliedText}\n"""`
+      );
+    }
+    parts.push(
+      extra
+        ? `ЗАВДАННЯ (головне, виконай саме його): ${extra}`
+        : `ЗАВДАННЯ: відреагуй на повідомлення з чату за правилами.`
+    );
+    if (notes.length) {
+      parts.push(`СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}`);
+    }
+
+    console.log(`[nd] /sendaind від ${user.id}, reply до ${replied?.from?.id ?? "-"}`);
+
+    const answer = await askNadya(parts.join("\n\n"));
+    const gen = startBotChain(chat.id, "nd", replied);
+    const sent = await ctx.api.sendMessage(chat.id, answer, {
+      message_thread_id: threadId,
+      reply_parameters: replied ? { message_id: replied.message_id } : undefined,
+    });
+    relayBotChain(chat.id, "nd", sent, gen);
+  } catch (err) {
+    console.error("Помилка /sendaind:", err);
+    await ctx.api
+      .sendMessage(user.id, `Не вдалося згенерувати відповідь (Надя): ${err.message}`)
+      .catch(() => {});
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+const ND_SLEEP_LINES = [
+  "всё, пошла спать, не будите",
+  "ну всё, я спатки, а вы тут не шумите",
+];
+const ND_WAKE_LINES = [
+  "я проснулась, шо тут без меня, наливайте",
+  "о, я уже тута, рассказывайте шо у вас",
+];
+
+botNd.command("sleepnd", (ctx) =>
+  adminControl(ctx, async ({ say }) => {
+    ndState.asleep = true;
+    console.log(`[admin] ${ctx.from.id}: Надя спить (автовідповідь вимкнено)`);
+    await say(pick(ND_SLEEP_LINES));
+  })
+);
+
+botNd.command("upnd", (ctx) =>
+  adminControl(ctx, async ({ say }) => {
+    ndState.asleep = false;
+    console.log(`[admin] ${ctx.from.id}: Надя прокинулась (автовідповідь увімкнено)`);
+    await say(pick(ND_WAKE_LINES));
+  })
+);
+
+async function ndReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
+  const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
+  const text = msgText(msg);
+  const media = detectMedia(msg);
+  const prev = msgText(botMsg);
+
+  const notes = [];
+  if (fromOtherBot) {
+    notes.push(
+      fromBot === "st"
+        ? `Співрозмовник - Віталя Сторожук з Любара, це інший бот чату, вигаданий персонаж. Відповідай йому у своєму стилі.`
+        : `Співрозмовник - Вова Назаренко, старший з Кличків, це інший бот чату, вигаданий персонаж. Відповідай йому у своєму стилі.`
+    );
+  }
+
+  const parts = [
+    prev ? `Твоє попереднє повідомлення в чаті:\n"""\n${prev}\n"""` : "",
+    media
+      ? `Співрозмовник відповів на нього, прикріпивши медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
+      : `Співрозмовник відповів на нього:\n"""\n${text}\n"""`,
+    media
+      ? `ЗАВДАННЯ: ти не можеш відкрити це медіа, бо в тебе плохой інтернет. Відповідай на кшталт "шо ты мне кидаешь, у меня интернет не тянет эти твои картинки" (своїми словами, російською, підлаштувавши слово під тип медіа: ${media[1]}), не вигадуй вміст медіа.${text ? " Можеш також відреагувати на текст." : ""}`
+      : `ЗАВДАННЯ: відповісти співрозмовнику, продовживши розмову за правилами.`,
+    notes.length ? `СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}` : "",
+  ].filter(Boolean);
+
+  console.log(`[nd] автовідповідь для ${user.id}, бот=${fromOtherBot}, медіа=${media ? media[0] : "-"}`);
+
+  const answer = await askNadya(parts.join("\n\n"));
+  return api.sendMessage(chatId, answer, {
+    message_thread_id: threadId,
+    reply_parameters: { message_id: msg.message_id },
+  });
+}
+
+botNd.on("message", async (ctx) => {
+  if (!AUTO_REPLY_ENABLED || ndState.asleep) return;
+  const chat = ctx.chat;
+  const user = ctx.from;
+  const msg = ctx.msg;
+  if (!user || user.is_bot || chat.type === "private") return;
+  if (!ALLOWED_CHAT_IDS.has(chat.id)) return;
+
+  const botMsg = msg.reply_to_message;
+  if (!botMsg || botMsg.from?.id !== ctx.me.id) return;
+
+  const text = msgText(msg);
+  if (!text && !detectMedia(msg)) return;
+  if (text.startsWith("/")) return;
+  if (isServiceMsg(botMsg)) return;
+
+  if (autoBusyNd.has(user.id)) return;
+  const limit = checkAutoReplyLimit(chat.id, user.id, "nd");
+  if (!limit.ok) {
+    console.log(`[nd] ліміт для ${user.id}: ${limit.reason}`);
+    await sendFloodReply(ctx, "nd");
+    return;
+  }
+  autoBusyNd.add(user.id);
+
+  const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
+  try {
+    await withTyping(ctx.api, chat.id, threadId, () =>
+      ndReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false })
+    );
+  } catch (err) {
+    console.error("Помилка автовідповіді Наді:", err.message);
+  } finally {
+    autoBusyNd.delete(user.id);
+  }
+});
+
+botNd.catch((err) => console.error("Помилка бота Наді:", err.error));
+
 bot.catch((err) => console.error("Помилка бота:", err.error));
 
 const PORT = process.env.PORT || 3000;
@@ -994,11 +1289,14 @@ bot.start({ onStart: (me) => console.log(`Бот @${me.username} запущен�
 botSt
   .start({ onStart: (me) => console.log(`Бот Віталі @${me.username} запущено`) })
   .catch((err) => console.error("Не вдалося запустити бота Віталі:", err.message));
+botNd
+  .start({ onStart: (me) => console.log(`Бот Наді @${me.username} запущено`) })
+  .catch((err) => console.error("Не вдалося запустити бота Наді:", err.message));
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.once(sig, async () => {
     server.close();
-    await Promise.allSettled([bot.stop(), botSt.stop()]);
+    await Promise.allSettled([bot.stop(), botSt.stop(), botNd.stop()]);
     store.close();
     process.exit(0);
   });
