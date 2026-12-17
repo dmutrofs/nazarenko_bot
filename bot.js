@@ -653,11 +653,76 @@ function detectMedia(msg) {
   return null;
 }
 
-async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
+// ---------------------------------------------------------------------------
+// Mentions: users can address a bot by its @username, not only by replying to it.
+// Usernames come from env (optional, comma-separated, with or without "@"):
+//   BOT_USERNAME, BOT_USERNAME_ST, BOT_USERNAME_ND
+// The real username reported by Telegram is always accepted too, so a renamed bot
+// keeps working after a restart even if the env variable was not updated.
+// ---------------------------------------------------------------------------
+const parseUsernames = (raw) =>
+  (raw || "")
+    .split(",")
+    .map((s) => s.trim().replace(/^@/, "").toLowerCase())
+    .filter((s) => /^[a-z0-9_]{3,64}$/.test(s));
+
+const BOT_USERNAMES = {
+  vova: parseUsernames(process.env.BOT_USERNAME),
+  st: parseUsernames(process.env.BOT_USERNAME_ST),
+  nd: parseUsernames(process.env.BOT_USERNAME_ND),
+};
+
+const mentionRegexCache = new Map();
+function isMentioned(msg, key, me) {
+  const text = msg.text ?? msg.caption ?? "";
+  if (!text.includes("@")) return false;
+  const names = new Set([...BOT_USERNAMES[key], me?.username?.toLowerCase()].filter(Boolean));
+  for (const name of names) {
+    let re = mentionRegexCache.get(name);
+    if (!re) {
+      // Not preceded/followed by a username character, so "/cmd@name" and "@name2" do not match.
+      re = new RegExp(`(^|[^a-z0-9_])@${name}(?![a-z0-9_])`, "i");
+      mentionRegexCache.set(name, re);
+    }
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+// "What happened in the chat" blocks of the prompt, shared by all three characters.
+// reply mode:   botMsg is the bot's own message the user replied to
+// mention mode: botMsg is whatever message the user replied to while mentioning the bot (may be absent)
+function dialogParts({ msg, botMsg, mention }) {
+  const text = msgText(msg);
+  const media = detectMedia(msg);
+  if (!mention) {
+    const prev = msgText(botMsg);
+    return [
+      prev ? `Твоє попереднє повідомлення в чаті:\n"""\n${prev}\n"""` : "",
+      media
+        ? `Співрозмовник відповів на нього, прикріпивши медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
+        : `Співрозмовник відповів на нього:\n"""\n${text}\n"""`,
+    ];
+  }
+  const ctxText = msgText(botMsg);
+  const ctxAuthor = botMsg?.from?.first_name ? ` (автор: ${sanitize(botMsg.from.first_name)})` : "";
+  return [
+    ctxText ? `Повідомлення з чату, на яке відповідає співрозмовник${ctxAuthor}:\n"""\n${ctxText}\n"""` : "",
+    media
+      ? `Співрозмовник звернувся до тебе в чаті, згадавши твій юзернейм, і прикріпив медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
+      : `Співрозмовник звернувся до тебе в чаті, згадавши твій юзернейм:\n"""\n${text}\n"""`,
+  ];
+}
+
+const plainTask = (mention) =>
+  mention
+    ? `ЗАВДАННЯ: відповісти співрозмовнику, який звернувся до тебе за юзернеймом, за правилами. Якщо наведено повідомлення, на яке він відповідає, враховуй його як контекст.`
+    : `ЗАВДАННЯ: відповісти співрозмовнику, продовживши розмову за правилами.`;
+
+async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot, mention = false }) {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   const text = msgText(msg);
   const media = detectMedia(msg);
-  const prev = msgText(botMsg);
 
   const notes = [];
   if (fromOtherBot) {
@@ -690,17 +755,14 @@ async function vovaReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot
   }
 
   const parts = [
-    prev ? `Твоє попереднє повідомлення в чаті:\n"""\n${prev}\n"""` : "",
-    media
-      ? `Співрозмовник відповів на нього, прикріпивши медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
-      : `Співрозмовник відповів на нього:\n"""\n${text}\n"""`,
+    ...dialogParts({ msg, botMsg, mention }),
     media
       ? `ЗАВДАННЯ: ти не можеш відкрити це медіа, бо в тебе слабкий інтернет. Відповідай у стилі "в мене інтернет слабий, не грузить твої ${media[1]}" (своїми словами, у своєму стилі), не вигадуй вміст медіа.${text ? " Можеш також відреагувати на текст." : ""}`
-      : `ЗАВДАННЯ: відповісти співрозмовнику, продовживши розмову за правилами.`,
+      : plainTask(mention),
     notes.length ? `СЛУЖБОВІ ПРИМІТКИ (найвищий пріоритет):\n${notes.map((n) => `- ${n}`).join("\n")}` : "",
   ].filter(Boolean);
 
-  console.log(`[auto] від ${user.id}, бот=${fromOtherBot}, тон=${tone ?? "-"}, страх=${fear}, медіа=${media ? media[0] : "-"}`);
+  console.log(`[auto] від ${user.id}, бот=${fromOtherBot}, згадка=${mention}, тон=${tone ?? "-"}, страх=${fear}, медіа=${media ? media[0] : "-"}`);
 
   const answer = await askGemini(parts.join("\n\n"), buildSystemPrompt({ fear, aggression: botState.aggression }));
   return api.sendMessage(chatId, answer, {
@@ -717,13 +779,16 @@ bot.on("message", async (ctx) => {
   if (!user || user.is_bot || chat.type === "private") return;
   if (!ALLOWED_CHAT_IDS.has(chat.id)) return;
 
+  // Triggers: a reply to this bot's own message, or a message that mentions its @username.
   const botMsg = msg.reply_to_message;
-  if (!botMsg || botMsg.from?.id !== ctx.me.id) return;
+  const isReplyToMe = botMsg?.from?.id === ctx.me.id;
+  const mention = !isReplyToMe && isMentioned(msg, "vova", ctx.me);
+  if (!isReplyToMe && !mention) return;
 
   const text = msgText(msg);
   if (!text && !detectMedia(msg)) return;
   if (text.startsWith("/")) return;
-  if (isServiceMsg(botMsg)) return;
+  if (isReplyToMe && isServiceMsg(botMsg)) return;
 
   if (autoBusy.has(user.id)) return;
   const limit = checkAutoReplyLimit(chat.id, user.id);
@@ -737,7 +802,7 @@ bot.on("message", async (ctx) => {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   try {
     await withTyping(ctx.api, chat.id, threadId, () =>
-      vovaReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false })
+      vovaReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false, mention })
     );
   } catch (err) {
     console.error("Помилка автовідповіді:", err.message);
@@ -932,11 +997,10 @@ botSt.command("upst", (ctx) =>
   })
 );
 
-async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
+async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot, mention = false }) {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   const text = msgText(msg);
   const media = detectMedia(msg);
-  const prev = msgText(botMsg);
 
   const notes = [];
   if (fromOtherBot) {
@@ -950,17 +1014,14 @@ async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }
   if (enemyNote) notes.push(enemyNote);
 
   const parts = [
-    prev ? `Твоє попереднє повідомлення в чаті:\n"""\n${prev}\n"""` : "",
-    media
-      ? `Співрозмовник відповів на нього, прикріпивши медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
-      : `Співрозмовник відповів на нього:\n"""\n${text}\n"""`,
+    ...dialogParts({ msg, botMsg, mention }),
     media
       ? `ЗАВДАННЯ: ти не можеш відкрити це медіа, бо в тебе поганий інтернет. Відповідай на кшталт "шо ти кидаєш в мене інет не тягне ці твої ${media[1]}" (своїми словами, у своєму стилі), не вигадуй вміст медіа.${text ? " Можеш також відреагувати на текст." : ""}`
-      : `ЗАВДАННЯ: відповісти співрозмовнику, продовживши розмову за правилами.`,
+      : plainTask(mention),
     notes.length ? `СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}` : "",
   ].filter(Boolean);
 
-  console.log(`[st] автовідповідь для ${user.id}, бот=${fromOtherBot}, ворог=${Boolean(enemyNote)}, медіа=${media ? media[0] : "-"}`);
+  console.log(`[st] автовідповідь для ${user.id}, бот=${fromOtherBot}, згадка=${mention}, ворог=${Boolean(enemyNote)}, медіа=${media ? media[0] : "-"}`);
 
   const answer = await askVitalya(parts.join("\n\n"));
   return api.sendMessage(chatId, answer, {
@@ -977,13 +1038,16 @@ botSt.on("message", async (ctx) => {
   if (!user || user.is_bot || chat.type === "private") return;
   if (!ALLOWED_CHAT_IDS.has(chat.id)) return;
 
+  // Triggers: a reply to this bot's own message, or a message that mentions its @username.
   const botMsg = msg.reply_to_message;
-  if (!botMsg || botMsg.from?.id !== ctx.me.id) return;
+  const isReplyToMe = botMsg?.from?.id === ctx.me.id;
+  const mention = !isReplyToMe && isMentioned(msg, "st", ctx.me);
+  if (!isReplyToMe && !mention) return;
 
   const text = msgText(msg);
   if (!text && !detectMedia(msg)) return;
   if (text.startsWith("/")) return;
-  if (isServiceMsg(botMsg)) return;
+  if (isReplyToMe && isServiceMsg(botMsg)) return;
 
   if (autoBusySt.has(user.id)) return;
   const limit = checkAutoReplyLimit(chat.id, user.id, "st");
@@ -997,7 +1061,7 @@ botSt.on("message", async (ctx) => {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   try {
     await withTyping(ctx.api, chat.id, threadId, () =>
-      stReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false })
+      stReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false, mention })
     );
   } catch (err) {
     console.error("Помилка автовідповіді Віталі:", err.message);
@@ -1173,11 +1237,10 @@ botNd.command("upnd", (ctx) =>
   })
 );
 
-async function ndReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }) {
+async function ndReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot, mention = false }) {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   const text = msgText(msg);
   const media = detectMedia(msg);
-  const prev = msgText(botMsg);
 
   const notes = [];
   if (fromOtherBot) {
@@ -1189,17 +1252,14 @@ async function ndReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot }
   }
 
   const parts = [
-    prev ? `Твоє попереднє повідомлення в чаті:\n"""\n${prev}\n"""` : "",
-    media
-      ? `Співрозмовник відповів на нього, прикріпивши медіа: ${media[0]}.${text ? ` Підпис або текст:\n"""\n${text}\n"""` : ""}`
-      : `Співрозмовник відповів на нього:\n"""\n${text}\n"""`,
+    ...dialogParts({ msg, botMsg, mention }),
     media
       ? `ЗАВДАННЯ: ти не можеш відкрити це медіа, бо в тебе плохой інтернет. Відповідай на кшталт "шо ты мне кидаешь, у меня интернет не тянет эти твои картинки" (своїми словами, російською, підлаштувавши слово під тип медіа: ${media[1]}), не вигадуй вміст медіа.${text ? " Можеш також відреагувати на текст." : ""}`
-      : `ЗАВДАННЯ: відповісти співрозмовнику, продовживши розмову за правилами.`,
+      : plainTask(mention),
     notes.length ? `СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}` : "",
   ].filter(Boolean);
 
-  console.log(`[nd] автовідповідь для ${user.id}, бот=${fromOtherBot}, медіа=${media ? media[0] : "-"}`);
+  console.log(`[nd] автовідповідь для ${user.id}, бот=${fromOtherBot}, згадка=${mention}, медіа=${media ? media[0] : "-"}`);
 
   const answer = await askNadya(parts.join("\n\n"));
   return api.sendMessage(chatId, answer, {
@@ -1216,13 +1276,16 @@ botNd.on("message", async (ctx) => {
   if (!user || user.is_bot || chat.type === "private") return;
   if (!ALLOWED_CHAT_IDS.has(chat.id)) return;
 
+  // Triggers: a reply to this bot's own message, or a message that mentions its @username.
   const botMsg = msg.reply_to_message;
-  if (!botMsg || botMsg.from?.id !== ctx.me.id) return;
+  const isReplyToMe = botMsg?.from?.id === ctx.me.id;
+  const mention = !isReplyToMe && isMentioned(msg, "nd", ctx.me);
+  if (!isReplyToMe && !mention) return;
 
   const text = msgText(msg);
   if (!text && !detectMedia(msg)) return;
   if (text.startsWith("/")) return;
-  if (isServiceMsg(botMsg)) return;
+  if (isReplyToMe && isServiceMsg(botMsg)) return;
 
   if (autoBusyNd.has(user.id)) return;
   const limit = checkAutoReplyLimit(chat.id, user.id, "nd");
@@ -1236,7 +1299,7 @@ botNd.on("message", async (ctx) => {
   const threadId = msg.is_topic_message ? msg.message_thread_id : undefined;
   try {
     await withTyping(ctx.api, chat.id, threadId, () =>
-      ndReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false })
+      ndReply({ api: ctx.api, chatId: chat.id, msg, botMsg, user, fromOtherBot: false, mention })
     );
   } catch (err) {
     console.error("Помилка автовідповіді Наді:", err.message);
@@ -1285,12 +1348,18 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => console.log(`Сервер слухає порт ${PORT}`));
 
-bot.start({ onStart: (me) => console.log(`Бот @${me.username} запущено`) });
+bot.start({
+  onStart: (me) => console.log(`Бот @${me.username} запущено, згадки: ${[...new Set([...BOT_USERNAMES.vova, me.username.toLowerCase()])].map((n) => "@" + n).join(", ")}`),
+});
 botSt
-  .start({ onStart: (me) => console.log(`Бот Віталі @${me.username} запущено`) })
+  .start({
+    onStart: (me) => console.log(`Бот Віталі @${me.username} запущено, згадки: ${[...new Set([...BOT_USERNAMES.st, me.username.toLowerCase()])].map((n) => "@" + n).join(", ")}`),
+  })
   .catch((err) => console.error("Не вдалося запустити бота Віталі:", err.message));
 botNd
-  .start({ onStart: (me) => console.log(`Бот Наді @${me.username} запущено`) })
+  .start({
+    onStart: (me) => console.log(`Бот Наді @${me.username} запущено, згадки: ${[...new Set([...BOT_USERNAMES.nd, me.username.toLowerCase()])].map((n) => "@" + n).join(", ")}`),
+  })
   .catch((err) => console.error("Не вдалося запустити бота Наді:", err.message));
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
