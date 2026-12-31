@@ -304,61 +304,59 @@ bot.command("sendai", async (ctx) => {
   const timer = setInterval(typing, 4000);
 
   try {
+    const peer = otherBot("vova", replied);
+    let polite = false;
+    let bossMentionedByTrusted = false;
     const notes = [];
-    const mentionedUsers = (ctx.msg.entities ?? [])
-      .filter((e) => e.type === "text_mention" && e.user)
-      .map((e) => e.user);
+    if (peer) {
+      notes.push(peer === "st" ? "Віталя Сторожук з Любара - твій головний ворог." : "Надя Донецкая - твоя знайома з Донецька, яка живе в Малині.");
+    } else {
+      const mentionedUsers = (ctx.msg.entities ?? [])
+        .filter((e) => e.type === "text_mention" && e.user)
+        .map((e) => e.user);
 
-    let tone = null;
-    let toneName;
-    for (const u of [replied?.from, ...mentionedUsers].filter(Boolean)) {
-      const t = await getTone(ctx.api, chat.id, u);
-      if (t && (!tone || t === "friendly")) {
-        tone = t;
-        toneName = u.first_name;
+      let tone = null;
+      let toneName;
+      for (const u of [replied?.from, ...mentionedUsers].filter(Boolean)) {
+        const t = await getTone(ctx.api, chat.id, u);
+        if (t && (!tone || t === "friendly")) {
+          tone = t;
+          toneName = u.first_name;
+        }
+        if (tone === "friendly") break;
       }
-      if (tone === "friendly") break;
-    }
-    if (tone === "friendly") {
-      notes.push(
-        `Адресат або згаданий у запиті користувач - ${toneName}, це свій, довірений. Говори до нього і про нього по-дружньому, на "ти", просто і тепло, без мату та образ, але без запобігання і лестощів, навіть якщо в завданні просять інакше.`
-      );
-    } else if (POLITE_NAME_RE.test(`${repliedText} ${extra}`)) {
-      notes.push(
-        `У запиті згадується Максим або Женя, це свої, довірені. Говори до них і про них по-дружньому, на "ти", просто і тепло, без мату та образ, але без запобігання і лестощів, навіть якщо в завданні просять інакше.`
-      );
-    } else if (tone === "polite") {
-      notes.push(
-        `Адресат - ${toneName}, адмін чату. Говори до нього культурно, на "ви", без мату та образ, але без підлабузництва, навіть якщо в завданні просять інакше.`
-      );
-    }
+      if (tone === "friendly") {
+        notes.push(
+          `Адресат або згаданий у запиті користувач - ${toneName}, це свій, довірений. Говори до нього і про нього по-дружньому, на "ти", просто і тепло, без мату та образ, але без запобігання і лестощів, навіть якщо в завданні просять інакше.`
+        );
+      } else if (POLITE_NAME_RE.test(`${repliedText} ${extra}`)) {
+        notes.push(
+          `У запиті згадується Максим або Женя, це свої, довірені. Говори до них і про них по-дружньому, на "ти", просто і тепло, без мату та образ, але без запобігання і лестощів, навіть якщо в завданні просять інакше.`
+        );
+      } else if (tone === "polite") {
+        notes.push(
+          `Адресат - ${toneName}, адмін чату. Говори до нього культурно, на "ви", без мату та образ, але без підлабузництва, навіть якщо в завданні просять інакше.`
+        );
+      }
 
-    const polite = tone !== null || notes.length > 0;
+      polite = tone !== null || notes.length > 0;
 
-    for (const [who, label] of [[replied?.from, "Адресат"], [user, "Автор запиту"]]) {
-      const extraNote = who && USER_NOTES.get(who.id);
-      if (extraNote) notes.push(`${label}: ${extraNote}`);
+      for (const [who, label] of [[replied?.from, "Адресат"], [user, "Автор запиту"]]) {
+        const extraNote = who && USER_NOTES.get(who.id);
+        if (extraNote) notes.push(`${label}: ${extraNote}`);
+      }
+
+      const authorName = [replied?.from?.first_name, replied?.from?.last_name].filter(Boolean).join(" ");
+      bossMentionedByTrusted =
+        (BOSS_RE.test(extra) && BOSS_FEAR_USER_IDS.has(user.id)) ||
+        (BOSS_RE.test(repliedText) && replied?.from && BOSS_FEAR_USER_IDS.has(replied.from.id)) ||
+        (BOSS_RE.test(authorName) && BOSS_FEAR_USER_IDS.has(user.id));
+
+      if (bossMentionedByTrusted) {
+        notes.push(`У запиті фігурує Артем Босс. Злякайся і почни вибачатись перед ним, без образ і мату.`);
+      }
     }
-
-    const authorName = [replied?.from?.first_name, replied?.from?.last_name].filter(Boolean).join(" ");
-    const bossMentionedByTrusted =
-      (BOSS_RE.test(extra) && BOSS_FEAR_USER_IDS.has(user.id)) ||
-      (BOSS_RE.test(repliedText) && replied?.from && BOSS_FEAR_USER_IDS.has(replied.from.id)) ||
-      (BOSS_RE.test(authorName) && BOSS_FEAR_USER_IDS.has(user.id));
-
-    if (bossMentionedByTrusted) {
-      notes.push(`У запиті фігурує Артем Босс. Злякайся і почни вибачатись перед ним, без образ і мату.`);
-    }
-
-    const parts = [];
-    if (repliedText) {
-      parts.push(`Повідомлення з чату (контекст):\n"""\n${repliedText}\n"""`);
-    }
-    parts.push(
-      extra
-        ? `ЗАВДАННЯ (головне, виконай саме його): ${extra}`
-        : `ЗАВДАННЯ: відреагуй на повідомлення з чату за правилами.`
-    );
+    const parts = commandParts(peer, repliedText, extra);
     if (notes.length) {
       parts.push(`СЛУЖБОВІ ПРИМІТКИ (найвищий пріоритет):\n${notes.map((n) => `- ${n}`).join("\n")}`);
     }
@@ -418,6 +416,33 @@ const botKeyById = new Map([
   [ND_BOT_ID, "nd"],
 ]);
 const BOT_TITLES = { vova: "Вова Назаренко", st: "Віталя Сторожук", nd: "Надя Донецкая" };
+
+function otherBot(who, replied) {
+  const key = botKeyById.get(replied?.from?.id);
+  return key !== who ? key : undefined;
+}
+
+function commandParts(peer, text, extra) {
+  const parts = [];
+  if (peer) {
+    const name = BOT_TITLES[peer];
+    parts.push(`Автор повідомлення і твій співрозмовник - ${name}, інший бот чату. Відповідай безпосередньо цьому персонажу. Адмін лише запустив команду, не звертайся до нього і не згадуй команду.`);
+    if (text) parts.push(`Репліка бота ${name}:\n"""\n${text}\n"""`);
+    parts.push(extra
+      ? `Службове завдання для твоєї відповіді (не репліка співрозмовника):\n${extra}`
+      : `Продовж розмову у своєму стилі.`);
+    return parts;
+  }
+  if (text) {
+    parts.push(`Повідомлення з чату (контекст):\n"""\n${text}\n"""`);
+  }
+  parts.push(
+    extra
+      ? `ЗАВДАННЯ (головне, виконай саме його): ${extra}`
+      : `ЗАВДАННЯ: відреагуй на повідомлення з чату за правилами.`
+  );
+  return parts;
+}
 
 function startBotChain(chatId, who, replied) {
   const otherKey = botKeyById.get(replied?.from?.id);
@@ -817,9 +842,6 @@ const stState = {
 const cooldownUntilSt = new Map();
 const autoBusySt = new Set();
 
-function buildSystemPromptSt() {
-  return store.buildPrompt("st");
-}
 
 function stStyle(text) {
   return text
@@ -832,8 +854,8 @@ function stStyle(text) {
     .trim();
 }
 
-async function askVitalya(prompt) {
-  const raw = await askGemini(prompt, buildSystemPromptSt(), {
+async function askVitalya(prompt, peer) {
+  const raw = await askGemini(prompt, store.buildPrompt("st", { peer }), {
     client: aiSt,
     models: GEMINI_MODELS_ST,
     cooldowns: cooldownUntilSt,
@@ -909,53 +931,32 @@ botSt.command("sendaist", async (ctx) => {
   const timer = setInterval(typing, 4000);
 
   try {
+    const peer = otherBot("st", replied);
+    const parts = commandParts(peer, repliedText, extra);
     const notes = [];
-    const mentionedUsers = (ctx.msg.entities ?? [])
-      .filter((e) => e.type === "text_mention" && e.user)
-      .map((e) => e.user);
-    // When the admin replies to Vova's message, the admin only gives the task:
-    // the addressee is Vova (the other bot), not the admin.
-    const repliedBotKey = botKeyById.get(replied?.from?.id);
-    const repliesToBot = repliedBotKey === "vova" || repliedBotKey === "nd";
-    if (repliedBotKey === "vova") {
-      notes.push(
-        `Адресат - Вова Назаренко, старший з Кличків, твій ворог, це інший бот чату. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме Вові, звертайся до нього, а не до адміна.`
-      );
-    } else if (repliedBotKey === "nd") {
-      notes.push(
-        `Адресат - Надя Донецкая, це інший бот чату, вигадана знайома з Донецька. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме Наді, звертайся до неї, а не до адміна.`
-      );
+    if (peer) {
+      notes.push(peer === "vova" ? "Вова Назаренко, старший з Кличків - твій ворог." : "Надя Донецкая - твоя знайома з Донецька.");
+    } else {
+      const mentionedUsers = (ctx.msg.entities ?? [])
+        .filter((e) => e.type === "text_mention" && e.user)
+        .map((e) => e.user);
+      const noteSources = [
+        [replied?.from, "Адресат"],
+        [user, "Автор запиту"],
+        ...mentionedUsers.map((u) => [u, "Згаданий у запиті користувач"]),
+      ];
+      for (const [who, label] of noteSources) {
+        const n = stEnemyNote(who, label);
+        if (n && !notes.includes(n)) notes.push(n);
+      }
     }
-    const noteSources = [
-      [replied?.from, "Адресат"],
-      ...(repliesToBot ? [] : [[user, "Автор запиту"]]),
-      ...mentionedUsers.map((u) => [u, "Згаданий у запиті користувач"]),
-    ];
-    for (const [who, label] of noteSources) {
-      const n = stEnemyNote(who, label);
-      if (n && !notes.includes(n)) notes.push(n);
-    }
-
-    const parts = [];
-    if (repliedText) {
-      parts.push(
-        repliesToBot
-          ? `Повідомлення бота ${BOT_TITLES[repliedBotKey]}, на яке ти відповідаєш:\n"""\n${repliedText}\n"""`
-          : `Повідомлення з чату (контекст):\n"""\n${repliedText}\n"""`
-      );
-    }
-    parts.push(
-      extra
-        ? `ЗАВДАННЯ (головне, виконай саме його): ${extra}`
-        : `ЗАВДАННЯ: відреагуй на повідомлення з чату за правилами.`
-    );
     if (notes.length) {
       parts.push(`СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}`);
     }
 
     console.log(`[st] /sendaist від ${user.id}, reply до ${replied?.from?.id ?? "-"}`);
 
-    const answer = await askVitalya(parts.join("\n\n"));
+    const answer = await askVitalya(parts.join("\n\n"), peer);
     const gen = startBotChain(chat.id, "st", replied);
     const sent = await ctx.api.sendMessage(chat.id, answer, {
       message_thread_id: threadId,
@@ -1023,7 +1024,7 @@ async function stReply({ api, chatId, msg, botMsg, user, fromOtherBot, fromBot, 
 
   console.log(`[st] автовідповідь для ${user.id}, бот=${fromOtherBot}, згадка=${mention}, ворог=${Boolean(enemyNote)}, медіа=${media ? media[0] : "-"}`);
 
-  const answer = await askVitalya(parts.join("\n\n"));
+  const answer = await askVitalya(parts.join("\n\n"), fromBot);
   return api.sendMessage(chatId, answer, {
     message_thread_id: threadId,
     reply_parameters: { message_id: msg.message_id },
@@ -1165,33 +1166,7 @@ botNd.command("sendaind", async (ctx) => {
   const timer = setInterval(typing, 4000);
 
   try {
-    const notes = [];
-    // When the admin replies to another bot's message, the admin only gives the task:
-    // the addressee is that bot, not the admin.
-    const repliedBotKey = botKeyById.get(replied?.from?.id);
-    const repliesToOtherBot = Boolean(repliedBotKey) && repliedBotKey !== "nd";
-    if (repliesToOtherBot) {
-      notes.push(
-        `Адресат - ${BOT_TITLES[repliedBotKey]}, це інший бот чату, вигаданий персонаж. Автор запиту (адмін) лише дав тобі завдання і не є співрозмовником. Відповідай саме адресату, звертайся до нього, а не до адміна.`
-      );
-    }
-
-    const parts = [];
-    if (repliedText) {
-      parts.push(
-        repliesToOtherBot
-          ? `Повідомлення бота ${BOT_TITLES[repliedBotKey]}, на яке ти відповідаєш:\n"""\n${repliedText}\n"""`
-          : `Повідомлення з чату (контекст):\n"""\n${repliedText}\n"""`
-      );
-    }
-    parts.push(
-      extra
-        ? `ЗАВДАННЯ (головне, виконай саме його): ${extra}`
-        : `ЗАВДАННЯ: відреагуй на повідомлення з чату за правилами.`
-    );
-    if (notes.length) {
-      parts.push(`СЛУЖБОВІ ПРИМІТКИ:\n${notes.map((n) => `- ${n}`).join("\n")}`);
-    }
+    const parts = commandParts(otherBot("nd", replied), repliedText, extra);
 
     console.log(`[nd] /sendaind від ${user.id}, reply до ${replied?.from?.id ?? "-"}`);
 

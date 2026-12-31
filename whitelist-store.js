@@ -199,6 +199,16 @@ export function createWhitelistStore({ url, authToken, defaults = {} }) {
     defaultRules[character] = RULE_DEFAULTS[character].map((r, i) => ({ id: -(i + 1), num: r.num, cond: r.cond, text: r.text, enabled: true }));
   }
   let rulesCache = structuredClone(defaultRules);
+  let stFearsVova = false;
+
+  async function setStFear(enabled) {
+    if (!ready) await init();
+    await client.execute({
+      sql: "INSERT OR REPLACE INTO meta (key, value) VALUES ('st_fears_vova', ?)",
+      args: [enabled ? "1" : "0"],
+    });
+    stFearsVova = enabled;
+  }
 
   let ready = false;
 
@@ -289,6 +299,8 @@ export function createWhitelistStore({ url, authToken, defaults = {} }) {
         enabled: Number(row.enabled) === 1,
       });
     }
+    const setting = await client.execute("SELECT value FROM meta WHERE key = 'st_fears_vova'");
+    stFearsVova = setting.rows[0]?.value === "1";
     rulesCache = nextRules;
   }
 
@@ -315,7 +327,9 @@ export function createWhitelistStore({ url, authToken, defaults = {} }) {
   function buildPrompt(character, ctx = {}) {
     const text = renderPrompt(rulesCache[character] ?? [], ctx);
     // If every rule was disabled or deleted, fall back to the defaults instead of sending an empty prompt.
-    return text || renderPrompt(defaultRules[character] ?? [], ctx);
+    const prompt = text || renderPrompt(defaultRules[character] ?? [], ctx);
+    if (character !== "st" || !stFearsVova || ctx.peer !== "vova") return prompt;
+    return prompt + "\n\nПріоритетний виняток із правил про безстрашність, агресію та ворогів. Зараз тобі пише Вова Назаренко, старший з Кличків. Ти його боїшся. Ніяковій, виправдовуйся, спробуй віджартуватись або помиритися. Не погрожуй йому й не провокуй його. Збережи свій суржик і манеру письма.";
   }
 
   async function addRule(character, { num, cond = "", text, enabled = true }) {
@@ -383,6 +397,8 @@ export function createWhitelistStore({ url, authToken, defaults = {} }) {
     remove,
     getRules: (character) => rulesCache[character] ?? [],
     buildPrompt,
+    getStFear: () => stFearsVova,
+    setStFear,
     addRule,
     updateRule,
     removeRule,

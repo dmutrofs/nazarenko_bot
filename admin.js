@@ -315,10 +315,18 @@ export function createAdminHandler({ store, login, passwordHash }) {
         title: def.title,
         conditions: Object.entries(def.conditions).map(([value, label]) => ({ value, label })),
         rules: store.getRules(key),
+        fearsVova: key === "st" ? store.getStFear() : undefined,
       }));
       return sendJson(res, secure, 200, { characters });
     }
 
+    if (api === "rules/st/fear" && method === "PUT") {
+      assertJsonBody(req);
+      const body = await readJson(req);
+      if (typeof body?.enabled !== "boolean") throw new HttpError(400, "Невірне значення перемикача");
+      await store.setStFear(body.enabled);
+      return sendJson(res, secure, 200, { ok: true });
+    }
     const rm = api.match(/^rules\/([a-z]+)(?:\/(\d{1,15}|reset|preview))?$/);
     if (rm) {
       const [, character, part] = rm;
@@ -328,7 +336,7 @@ export function createAdminHandler({ store, login, passwordHash }) {
         const q = new URL(req.url, "http://localhost").searchParams;
         const a = q.get("aggr");
         const aggression = a === "0" || a === "1" || a === "2" ? Number(a) : 1;
-        const prompt = store.buildPrompt(character, { aggression, fear: q.get("fear") === "1" });
+        const prompt = store.buildPrompt(character, { aggression, fear: q.get("fear") === "1", peer: q.get("peer") });
         return sendJson(res, secure, 200, { prompt });
       }
       if (method === "POST" && part === undefined) {
@@ -651,6 +659,23 @@ const PAGE_HTML = `<!doctype html>
       el("h2", {}, "Правила: " + ch.title),
       el("p", { class: "muted" }, "Зміни діють одразу, перезапуск не потрібен. Номер правила сталий: після видалення інших правил посилання на кшталт «пункт 8» у текстах не збиваються. Номер 0 це вступний рядок без номера. Правила з умовою діють лише в зазначеному режимі. Не видаляйте правила, які згадують блоки ЗАВДАННЯ та СЛУЖБОВІ ПРИМІТКИ: бот формує запити саме з ними."),
       renderPreview(ch));
+    if (ch.key === "st") {
+      const toggle = el("input", { type: "checkbox", id: "st-fear" });
+      toggle.checked = ch.fearsVova;
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        try {
+          await api("PUT", "rules/st/fear", { enabled: toggle.checked });
+          intro.querySelector("details").replaceWith(renderPreview(ch));
+          toast("Збережено");
+        } catch (e) {
+          toggle.checked = !toggle.checked;
+          toast(e.message, true);
+        } finally { toggle.disabled = false; }
+      });
+      intro.insertBefore(el("label", { class: "check", for: "st-fear" }, toggle,
+        "Віталя боїться Вови Назаренка у відповідях його боту"), intro.lastChild);
+    }
     root.append(intro);
     for (const rule of ch.rules) root.append(renderRule(ch, rule));
     root.append(renderAddRule(ch));
@@ -680,12 +705,13 @@ const PAGE_HTML = `<!doctype html>
       btn.disabled = true;
       try {
         const q = ch.key === "vova" ? "?aggr=" + aggr.value + "&fear=" + (fear.checked ? "1" : "0") : "";
-        const data = await api("GET", "rules/" + ch.key + "/preview" + q);
+        const data = await api("GET", "rules/" + ch.key + "/preview" + (ch.key === "st" ? "?peer=vova" : q));
         out.textContent = data.prompt;
         out.classList.remove("hidden");
       } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
     });
     const tools = el("div", { class: "tools" }, btn);
+    if (ch.key === "st") tools.append("Для відповіді Вові Назаренку");
     if (ch.key === "vova") tools.append(aggr, fearLabel);
     return el("details", {}, el("summary", {}, "Підсумковий промпт (як його бачить Gemini)"), tools, out);
   }
